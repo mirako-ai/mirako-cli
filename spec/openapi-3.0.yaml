@@ -334,22 +334,31 @@ components:
       additionalProperties: false
       properties:
         prompt:
-          description: The prompt for the avatar generation.
+          description: The prompt for the avatar generation or optional styling guidance. Required when subject_image is not provided.
           example: A realistic photo of an Asian girl with long black hair, round-shaped eyes, wearing pink t-shirt, standing in front of a solid background.
           maxLength: 1000
           type: string
+        reference_images:
+          description: Optional reference images (max 3, unique roles) to steer the avatar's background, outfit, or visual style.
+          items:
+            $ref: "#/components/schemas/ReferenceImage"
+          maxItems: 3
+          nullable: true
+          type: array
         seed:
           deprecated: true
-          description: Nano Banana 2.1 does not support seeds. Omit this field or use 0.
+          description: Nano Banana 3 does not support seeds. Omit this field or use 0.
           format: int64
           maximum: 0
           minimum: 0
           type: integer
+        subject_image:
+          description: Optional base64-encoded photo or RFC2397 data URL (JPEG, PNG, or static WebP) of the person whose facial identity the avatar should preserve.
+          example: data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD...
+          type: string
         webhook:
           $ref: "#/components/schemas/Webhook"
           description: The webhook url to notify when the task is completed. If not provided, the user can poll the task status.
-      required:
-        - prompt
       type: object
     AsyncGenerateAvatarApiResponseBody:
       additionalProperties: false
@@ -394,35 +403,6 @@ components:
         data:
           $ref: "#/components/schemas/AsyncTaskStatus"
           description: The task status for the avatar motion generation task
-      type: object
-    AsyncGenerateAvatarWebhookRequestBody:
-      additionalProperties: true
-      properties:
-        delayTime:
-          description: The time taken to process the request
-          format: int64
-          type: integer
-        error:
-          description: The error message if any
-          type: string
-        executionTime:
-          description: The time taken to process the request
-          format: int64
-          type: integer
-        id:
-          description: The id of the request
-          type: string
-        output:
-          $ref: "#/components/schemas/GenerateAvatarOutput"
-          description: The output of the request
-        status:
-          description: The status of the request. Possible values are 'IN_QUEUE', 'IN_PROGRESS', 'COMPLETED', 'FAILED', 'CANCELED', 'TIMED_OUT'
-          type: string
-      required:
-        - id
-        - delayTime
-        - executionTime
-        - status
       type: object
     AsyncGenerateImageApiRequestBody:
       additionalProperties: false
@@ -914,13 +894,6 @@ components:
         - executionTime
         - status
       type: object
-    GenerateAvatarOutput:
-      additionalProperties: false
-      properties:
-        image:
-          description: The generated avatar image, in base64 format
-          type: string
-      type: object
     GenerateAvatarStatusApiResponseBody:
       additionalProperties: false
       properties:
@@ -1274,6 +1247,9 @@ components:
             $ref: "#/components/schemas/AgentRouteResponse"
           nullable: true
           type: array
+        next_cursor:
+          description: Opaque cursor for fetching the next page, omitted when there are no more results
+          type: string
       required:
         - data
       type: object
@@ -1485,6 +1461,44 @@ components:
         - unit_cost
         - last_update
       type: object
+    PurgeInactiveAgentRoutesApiResponseBody:
+      additionalProperties: false
+      properties:
+        data:
+          $ref: "#/components/schemas/PurgeInactiveAgentRoutesResult"
+          description: Batch purge summary
+      required:
+        - data
+      type: object
+    PurgeInactiveAgentRoutesInput:
+      additionalProperties: false
+      properties:
+        limit:
+          description: Maximum number of inactive routes to delete in one batch (default 500, max 1000)
+          example: 500
+          format: int64
+          maximum: 1000
+          minimum: 1
+          nullable: true
+          type: integer
+        retention_days:
+          description: Minimum age in days since revocation or expiration before deletion (default 90)
+          example: 90
+          format: int64
+          minimum: 1
+          nullable: true
+          type: integer
+      type: object
+    PurgeInactiveAgentRoutesResult:
+      additionalProperties: false
+      properties:
+        deleted_count:
+          description: Number of expired or revoked routes deleted in this batch
+          format: int64
+          type: integer
+      required:
+        - deleted_count
+      type: object
     ReconcileAgentRoutesApiResponseBody:
       additionalProperties: false
       properties:
@@ -1546,6 +1560,25 @@ components:
         - route_version
         - expires_at
         - revoked_at
+      type: object
+    ReferenceImage:
+      additionalProperties: false
+      properties:
+        data:
+          description: Base64-encoded image or RFC2397 data URL (JPEG, PNG, or static WebP).
+          example: data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD...
+          type: string
+        role:
+          description: "Role of this reference image: 'background', 'outfit', or 'style'."
+          enum:
+            - background
+            - outfit
+            - style
+          example: background
+          type: string
+      required:
+        - role
+        - data
       type: object
     RemoteFile:
       additionalProperties: false
@@ -1734,6 +1767,9 @@ components:
           description: Optional parameters to control the style of the output audio.
         return_type:
           description: Return type of the audio, either 'b64_audio_str' or 'file_url'.
+          enum:
+            - b64_audio_str
+            - file_url
           example: b64_audio_str
           type: string
         text:
@@ -1955,8 +1991,37 @@ openapi: 3.0.3
 paths:
   /v1/agent-routes:
     get:
-      description: List all routes owned by the authenticated user across agents.
+      description: List all routes owned by the authenticated user across agents. Supports optional status filtering and cursor pagination.
       operationId: ListOwnerAgentRoutes
+      parameters:
+        - description: Optional derived lifecycle status filter
+          explode: false
+          in: query
+          name: status
+          schema:
+            description: Optional derived lifecycle status filter
+            enum:
+              - active
+              - expired
+              - revoked
+            type: string
+        - description: Optional page size (1-100). Omit without cursor to return all matching routes.
+          explode: false
+          in: query
+          name: limit
+          schema:
+            description: Optional page size (1-100). Omit without cursor to return all matching routes.
+            format: int64
+            maximum: 100
+            minimum: 1
+            type: integer
+        - description: Optional opaque pagination cursor returned by a previous list response
+          explode: false
+          in: query
+          name: cursor
+          schema:
+            description: Optional opaque pagination cursor returned by a previous list response
+            type: string
       responses:
         "200":
           content:
@@ -2128,7 +2193,7 @@ paths:
         - Agents
   /v1/agents/{agent_id}/routes:
     get:
-      description: List routes for an owned agent.
+      description: List routes for an owned agent. Supports optional status filtering and cursor pagination.
       operationId: ListAgentRoutes
       parameters:
         - description: Owned target agent ID
@@ -2139,6 +2204,34 @@ paths:
           schema:
             description: Owned target agent ID
             example: b1b2c3d4-e5f6-4890-9234-567890abcdef
+            type: string
+        - description: Optional derived lifecycle status filter
+          explode: false
+          in: query
+          name: status
+          schema:
+            description: Optional derived lifecycle status filter
+            enum:
+              - active
+              - expired
+              - revoked
+            type: string
+        - description: Optional page size (1-100). Omit without cursor to return all matching routes.
+          explode: false
+          in: query
+          name: limit
+          schema:
+            description: Optional page size (1-100). Omit without cursor to return all matching routes.
+            format: int64
+            maximum: 100
+            minimum: 1
+            type: integer
+        - description: Optional opaque pagination cursor returned by a previous list response
+          explode: false
+          in: query
+          name: cursor
+          schema:
+            description: Optional opaque pagination cursor returned by a previous list response
             type: string
       responses:
         "200":
@@ -2326,7 +2419,7 @@ paths:
         - Avatar
   /v1/avatar/async_generate:
     post:
-      description: Create an avatar generation task. This is an async operation.
+      description: Create an avatar generation task. Supports zero-shot prompt generation as well as optional subject photo and background/outfit/style reference images. This is an async operation.
       operationId: GenerateAvatarAsync
       requestBody:
         content:

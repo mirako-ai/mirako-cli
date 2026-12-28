@@ -2,6 +2,7 @@ package avatar
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -178,21 +179,129 @@ func formatSupportedInteractiveModels(models *[]string) string {
 	return strings.Join(*models, ", ")
 }
 
+const maxAvatarInputImageBytes = 8 * 1024 * 1024
+
 func newGenerateCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "generate",
 		Short: "Generate a new avatar",
-		Long:  `Generate a new avatar using AI and save it to disk`,
+		Long:  `Generate a new avatar using AI (from a text prompt and/or subject and reference images) and save it to disk`,
 		RunE:  runGenerate,
 	}
 
-	cmd.Flags().StringP("prompt", "p", "", "Prompt for avatar generation (max 1000 characters)")
-	cmd.Flags().Int64P("seed", "s", 0, "Seed for reproducible generation (optional)")
+	cmd.Flags().StringP("prompt", "p", "", "Prompt for avatar generation or optional styling guidance (max 1000 characters; required unless --subject-image is provided)")
+	cmd.Flags().String("subject-image", "", "Path to a subject photo (JPEG, PNG, or static WebP) whose facial identity the avatar should preserve")
+	cmd.Flags().String("background-image", "", "Path to a background reference image (JPEG, PNG, or static WebP)")
+	cmd.Flags().String("outfit-image", "", "Path to an outfit reference image (JPEG, PNG, or static WebP)")
+	cmd.Flags().String("style-image", "", "Path to a visual style reference image (JPEG, PNG, or static WebP)")
+	cmd.Flags().Int64P("seed", "s", 0, "Deprecated: Nano Banana 3 does not support seeds (omit or use 0)")
 	cmd.Flags().StringP("output", "o", "", "Output file path for the generated avatar (e.g., ./output/avatar.jpg)")
 	cmd.Flags().BoolP("no-save", "n", false, "Skip saving the image to disk")
 	cmd.Flags().IntP("poll-interval", "i", 2, "Polling interval in seconds for checking status")
 
 	return cmd
+}
+
+func detectAvatarImageMIME(data []byte) (string, error) {
+	switch {
+	case len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff:
+		return "image/jpeg", nil
+	case len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}):
+		return "image/png", nil
+	case len(data) >= 16 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP":
+		if string(data[12:16]) == "VP8X" && len(data) > 20 && data[20]&0x02 != 0 {
+			return "", fmt.Errorf("animated WebP images are not supported")
+		}
+		return "image/webp", nil
+	default:
+		return "", fmt.Errorf("only JPEG, PNG, and static WebP images are supported")
+	}
+}
+
+func encodeAvatarImageToDataURL(imagePath string) (string, error) {
+	imageData, err := os.ReadFile(imagePath)
+	if err != nil {
+		return "", fmt.Errorf("failed to read image file %s: %w", imagePath, err)
+	}
+	if len(imageData) == 0 {
+		return "", fmt.Errorf("image file %s is empty", imagePath)
+	}
+	if len(imageData) > maxAvatarInputImageBytes {
+		return "", fmt.Errorf("image file %s exceeds maximum size of %d MiB", imagePath, maxAvatarInputImageBytes/(1024*1024))
+	}
+
+	contentType, err := detectAvatarImageMIME(imageData)
+	if err != nil {
+		return "", fmt.Errorf("invalid image file %s: %w", imagePath, err)
+	}
+
+	return fmt.Sprintf("data:%s;base64,%s", contentType, base64.StdEncoding.EncodeToString(imageData)), nil
+}
+
+func buildGenerateAvatarRequest(
+	prompt string,
+	subjectImagePath string,
+	backgroundImagePath string,
+	outfitImagePath string,
+	styleImagePath string,
+	seed int64,
+) (api.GenerateAvatarAsyncJSONRequestBody, error) {
+	trimmedPrompt := strings.TrimSpace(prompt)
+	trimmedSubject := strings.TrimSpace(subjectImagePath)
+	if trimmedPrompt == "" && trimmedSubject == "" {
+		return api.GenerateAvatarAsyncJSONRequestBody{}, fmt.Errorf("either --prompt or --subject-image is required")
+	}
+	if len(prompt) > 1000 {
+		return api.GenerateAvatarAsyncJSONRequestBody{}, fmt.Errorf("prompt is too long (max 1000 characters, got %d)", len(prompt))
+	}
+
+	body := api.GenerateAvatarAsyncJSONRequestBody{}
+	if trimmedPrompt != "" {
+		p := prompt
+		body.Prompt = &p
+	}
+	if seed != 0 {
+		s := seed
+		body.Seed = &s
+	}
+
+	if trimmedSubject != "" {
+		encoded, err := encodeAvatarImageToDataURL(trimmedSubject)
+		if err != nil {
+			return api.GenerateAvatarAsyncJSONRequestBody{}, fmt.Errorf("subject image: %w", err)
+		}
+		body.SubjectImage = &encoded
+	}
+
+	refInputs := []struct {
+		role api.ReferenceImageRole
+		flag string
+		path string
+	}{
+		{role: api.Background, flag: "background-image", path: strings.TrimSpace(backgroundImagePath)},
+		{role: api.Outfit, flag: "outfit-image", path: strings.TrimSpace(outfitImagePath)},
+		{role: api.Style, flag: "style-image", path: strings.TrimSpace(styleImagePath)},
+	}
+
+	var refs []api.ReferenceImage
+	for _, ref := range refInputs {
+		if ref.path == "" {
+			continue
+		}
+		encoded, err := encodeAvatarImageToDataURL(ref.path)
+		if err != nil {
+			return api.GenerateAvatarAsyncJSONRequestBody{}, fmt.Errorf("%s: %w", ref.flag, err)
+		}
+		refs = append(refs, api.ReferenceImage{
+			Role: ref.role,
+			Data: encoded,
+		})
+	}
+	if len(refs) > 0 {
+		body.ReferenceImages = &refs
+	}
+
+	return body, nil
 }
 
 func runGenerate(cmd *cobra.Command, args []string) error {
@@ -204,23 +313,25 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 	}
 
 	prompt, _ := cmd.Flags().GetString("prompt")
-	if prompt == "" {
-		return fmt.Errorf("prompt is required. Use --prompt flag")
-	}
-
-	// Validate prompt length (max 1000 characters per API spec)
-	if len(prompt) > 1000 {
-		return fmt.Errorf("prompt is too long (max 1000 characters, got %d)", len(prompt))
-	}
-
+	subjectImagePath, _ := cmd.Flags().GetString("subject-image")
+	backgroundImagePath, _ := cmd.Flags().GetString("background-image")
+	outfitImagePath, _ := cmd.Flags().GetString("outfit-image")
+	styleImagePath, _ := cmd.Flags().GetString("style-image")
 	outputPath, _ := cmd.Flags().GetString("output")
 	noSave, _ := cmd.Flags().GetBool("no-save")
 	pollInterval, _ := cmd.Flags().GetInt("poll-interval")
-
 	seed, _ := cmd.Flags().GetInt64("seed")
-	var seedPtr *int64
-	if seed != 0 {
-		seedPtr = &seed
+
+	reqBody, err := buildGenerateAvatarRequest(
+		prompt,
+		subjectImagePath,
+		backgroundImagePath,
+		outfitImagePath,
+		styleImagePath,
+		seed,
+	)
+	if err != nil {
+		return err
 	}
 
 	client, err := client.New(cfg)
@@ -230,7 +341,7 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 
 	// Start generation
 	fmt.Printf("🚀 Starting avatar generation...\n")
-	resp, err := client.GenerateAvatar(ctx, prompt, seedPtr)
+	resp, err := client.GenerateAvatar(ctx, reqBody)
 	if err != nil {
 		if apiErr, ok := errors.IsAPIError(err); ok {
 			return fmt.Errorf("%s", apiErr.GetUserFriendlyMessage())

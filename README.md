@@ -161,6 +161,16 @@ mirako avatar list
 # Generate a new avatar from text prompt (max 1000 characters)
 mirako avatar generate --prompt "A professional business woman in a suit"
 
+# Generate an avatar from your own photo (no prompt required)
+mirako avatar generate --subject-image path/to/selfie.jpg
+
+# Generate an avatar from a photo with optional background, outfit, and style reference images
+mirako avatar generate \
+  --subject-image path/to/selfie.jpg \
+  --background-image path/to/office.jpg \
+  --outfit-image path/to/blazer.png \
+  --prompt "warm natural window light"
+
 # Build avatar from image
 mirako avatar build --name "My Avatar" --image path/to/photo.jpg
 
