@@ -151,7 +151,7 @@ func (c *Client) CreateAgentRoute(ctx context.Context, agentID string, body api.
 }
 
 func (c *Client) ListOwnerAgentRoutes(ctx context.Context) (*api.ListAgentRoutesApiResponseBody, error) {
-	resp, err := c.sdkClient.ListOwnerAgentRoutes(ctx)
+	resp, err := c.sdkClient.ListOwnerAgentRoutes(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -281,12 +281,13 @@ func (c *Client) GetAvatar(ctx context.Context, id string) (*api.GetAvatarApiRes
 	return &result, nil
 }
 
-func (c *Client) GenerateAvatar(ctx context.Context, prompt string, seed *int64) (*api.AsyncGenerateAvatarApiResponseBody, error) {
-	body := api.GenerateAvatarAsyncJSONRequestBody{
-		Prompt: prompt,
-		Seed:   seed,
+func (c *Client) GenerateAvatar(ctx context.Context, body api.GenerateAvatarAsyncJSONRequestBody) (*api.AsyncGenerateAvatarApiResponseBody, error) {
+	bodyBytes, err := marshalJSONOmitNullFields(body)
+	if err != nil {
+		return nil, err
 	}
-	resp, err := c.sdkClient.GenerateAvatarAsync(ctx, body)
+
+	resp, err := c.sdkClient.GenerateAvatarAsyncWithBody(ctx, "application/json", bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -444,7 +445,7 @@ func (c *Client) TextToSpeech(ctx context.Context, text, voiceProfileID, returnT
 	body := api.ConvertTextToSpeechJSONRequestBody{
 		Text:            text,
 		VoiceProfileId:  voiceProfileID,
-		ReturnType:      returnType,
+		ReturnType:      api.TTSApiRequestBodyReturnType(returnType),
 		ChineseLanguage: chineseLanguage,
 		Opts:            opts,
 	}
